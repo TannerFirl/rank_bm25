@@ -30,7 +30,11 @@ class BM25:
     def _initialize(self, corpus):
         nd = {}  # word -> number of documents with word
         num_doc = 0
-        for document in corpus:
+        # Per-term postings (doc ids + frequencies) so get_scores can build the
+        # frequency vector for a query term without scanning every document.
+        term_doc_ids = {}
+        term_freqs = {}
+        for index, document in enumerate(corpus):
             self.doc_len.append(len(document))
             num_doc += len(document)
 
@@ -46,11 +50,28 @@ class BM25:
                     nd[word]+=1
                 except KeyError:
                     nd[word] = 1
+                term_doc_ids.setdefault(word, []).append(index)
+                term_freqs.setdefault(word, []).append(freq)
 
             self.corpus_size += 1
 
         self.avgdl = num_doc / self.corpus_size
+        self._doc_ids_by_term = {word: np.array(ids) for word, ids in term_doc_ids.items()}
+        self._freqs_by_term = {word: np.array(freqs, dtype=np.float64) for word, freqs in term_freqs.items()}
         return nd
+
+    def _term_freq_vector(self, term):
+        """
+        Return an array of length corpus_size holding the frequency of `term` in
+        each document (0 where the term is absent). Built from the postings
+        precomputed in _initialize, so only the documents containing `term` need
+        to be touched instead of scanning the whole corpus for every query term.
+        """
+        vec = np.zeros(self.corpus_size)
+        doc_ids = self._doc_ids_by_term.get(term)
+        if doc_ids is not None:
+            vec[doc_ids] = self._freqs_by_term[term]
+        return vec
 
     def _tokenize_corpus(self, corpus):
         pool = Pool(cpu_count())
@@ -115,7 +136,7 @@ class BM25Okapi(BM25):
         score = np.zeros(self.corpus_size)
         doc_len = np.array(self.doc_len)
         for q in query:
-            q_freq = np.array([(doc.get(q) or 0) for doc in self.doc_freqs])
+            q_freq = self._term_freq_vector(q)
             score += (self.idf.get(q) or 0) * (q_freq * (self.k1 + 1) /
                                                (q_freq + self.k1 * (1 - self.b + self.b * doc_len / self.avgdl)))
         return score
@@ -151,7 +172,7 @@ class BM25L(BM25):
         score = np.zeros(self.corpus_size)
         doc_len = np.array(self.doc_len)
         for q in query:
-            q_freq = np.array([(doc.get(q) or 0) for doc in self.doc_freqs])
+            q_freq = self._term_freq_vector(q)
             ctd = q_freq / (1 - self.b + self.b * doc_len / self.avgdl)
             score += (self.idf.get(q) or 0) * (self.k1 + 1) * (ctd + self.delta) / \
                      (self.k1 + ctd + self.delta)
@@ -189,7 +210,7 @@ class BM25Plus(BM25):
         score = np.zeros(self.corpus_size)
         doc_len = np.array(self.doc_len)
         for q in query:
-            q_freq = np.array([(doc.get(q) or 0) for doc in self.doc_freqs])
+            q_freq = self._term_freq_vector(q)
             score += (self.idf.get(q) or 0) * (self.delta + (q_freq * (self.k1 + 1)) /
                                                (self.k1 * (1 - self.b + self.b * doc_len / self.avgdl) + q_freq))
         return score
